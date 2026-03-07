@@ -18,6 +18,12 @@ def huggingface_forward(forward):
         num_key_value_heads = self.num_key_value_heads if hasattr(self, 'num_key_value_heads') else self.config.num_key_value_heads
         head_dim = self.head_dim if hasattr(self, 'head_dim') else (self.config.hidden_size // num_heads)
 
+        # Some transformers versions (flash attention path) pass 2D
+        # (seq_len, hidden) instead of 3D (batch, seq, hidden).
+        squeezed = hidden_states.dim() == 2
+        if squeezed:
+            hidden_states = hidden_states.unsqueeze(0)
+
         # Use _inf_llm_rope stored on this module — avoids passing the
         # RotaryEmbeddingESM object through position_ids, which confuses
         # newer transformers decoder layers that expect an integer tensor.
@@ -29,6 +35,9 @@ def huggingface_forward(forward):
             self.q_proj, self.k_proj, self.v_proj, self.o_proj,
             head_dim, num_heads, num_key_value_heads
         )
+
+        if squeezed:
+            o = o.squeeze(0)
 
         # Return 2 values to match transformers >= 4.46 attention API:
         # (attn_output, attn_weights=None)
