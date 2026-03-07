@@ -18,17 +18,20 @@ def huggingface_forward(forward):
         num_key_value_heads = self.num_key_value_heads if hasattr(self, 'num_key_value_heads') else self.config.num_key_value_heads
         head_dim = self.head_dim if hasattr(self, 'head_dim') else (self.config.hidden_size // num_heads)
 
-        # Use per-layer stored ContextManager; ignore passed past_key_value
-        # since InfLLM's ContextManager is stateful and updated in-place.
+        # Use _inf_llm_rope stored on this module — avoids passing the
+        # RotaryEmbeddingESM object through position_ids, which confuses
+        # newer transformers decoder layers that expect an integer tensor.
         o, self._inf_llm_cache = forward(
             self, hidden_states, hidden_states,
-            position_ids, True,  # InfLLM always requires use_cache=True
+            self._inf_llm_rope,  # InfLLM's rotary embedding
+            True,                # InfLLM always requires use_cache=True
             self._inf_llm_cache,
             self.q_proj, self.k_proj, self.v_proj, self.o_proj,
             head_dim, num_heads, num_key_value_heads
         )
 
-        # Return 2 values to match transformers >= 4.46 attention API
+        # Return 2 values to match transformers >= 4.46 attention API:
+        # (attn_output, attn_weights=None)
         return o, None
 
     return hf_forward
@@ -88,6 +91,14 @@ def patch_hf(
             for layer in self.layers:
                 layer.self_attn._inf_llm_cache = None
 
+        # Compute proper integer position_ids for the decoder layer.
+        # The decoder layer uses these for its standard rotary embedding
+        # computation (which our hf_forward will ignore in favour of
+        # _inf_llm_rope stored on each attention module).
+        if position_ids is None:
+            device = inputs_embeds.device
+            position_ids = torch.arange(seq_length, device=device).unsqueeze(0).expand(batch_size, -1)
+
         hidden_states = inputs_embeds
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
@@ -96,13 +107,13 @@ def patch_hf(
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            # Pass position_bias (InfLLM's RotaryEmbeddingESM) as position_ids.
-            # Pass use_cache=False to avoid the standard transformers cache API —
-            # InfLLM manages its own cache via _inf_llm_cache on each attention layer.
+            # Pass use_cache=False — InfLLM manages its own cache internally
+            # via _inf_llm_cache on each attention module, so we don't need
+            # the standard transformers cache to be returned from the layer.
             layer_outputs = decoder_layer(
                 hidden_states,
                 attention_mask=attention_mask,
-                position_ids=self.position_bias,
+                position_ids=position_ids,
                 output_attentions=output_attentions,
                 use_cache=False,
             )
@@ -117,10 +128,8 @@ def patch_hf(
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
-        # Collect InfLLM ContextManagers from each attention layer as the pkv.
-        # Returning a non-None pkv signals to model.generate() that the cache
-        # is live; on the next step past_key_values will be non-None so caches
-        # won't be reset.
+        # Collect InfLLM ContextManagers as the pkv so model.generate()
+        # knows the cache is live and won't reset on the next step.
         pkv = tuple(layer.self_attn._inf_llm_cache for layer in self.layers) if use_cache else None
 
         if not return_dict:
@@ -159,12 +168,13 @@ def patch_hf(
         model.config.hidden_size // model.config.num_attention_heads
     )
     rope = RotaryEmbeddingESM(head_dim, base, distance_scale)
-    model.model.position_bias = rope
+    model.model.position_bias = rope  # keep for backward compat with chat.py
 
     def set_forward(m):
         if isinstance(m, Attention):
             m._old_forward = m.forward
-            m._inf_llm_cache = None  # per-layer InfLLM ContextManager
+            m._inf_llm_cache = None        # per-layer InfLLM ContextManager
+            m._inf_llm_rope = rope         # InfLLM rotary embedding
             m.forward = forward.__get__(m, Attention)
 
     model.apply(set_forward)
