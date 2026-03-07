@@ -2,3 +2,4 @@ __pycache__
 *.jsonl
 benchmark/data
 models
+flash_attn-2.6.3+cu123torch2.4cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
