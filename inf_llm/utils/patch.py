@@ -149,11 +149,16 @@ def patch_hf(
     else:
         raise ValueError("Only supports llama, mistral and qwen2 models.")
 
-    hf_rope = model.model.layers[0].self_attn.rotary_emb 
-    base = base if base is not None else hf_rope.base
+    # hf_rope = model.model.layers[0].self_attn.rotary_fn 
+    if hasattr(model.config, 'rope_parameters') and model.config.rope_parameters:
+        base = model.config.rope_parameters.get('rope_theta', 10000.0)
+    else:
+        # For older models
+        base = getattr(model.config, 'rope_theta', 10000.0)
     distance_scale = distance_scale if distance_scale is not None else 1.0
+    head_dim = model.config.head_dim
     rope = RotaryEmbeddingESM(
-        hf_rope.dim,
+        head_dim,
         base,
         distance_scale
     )
