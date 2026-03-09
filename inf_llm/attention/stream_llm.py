@@ -17,6 +17,8 @@ def stream_llm_forward(n_local, n_init, fattn: bool = False, *args, **kwargs):
         batch_size = query.size(0)
         len_q = query.size(1)
         len_k = key_value.size(1)
+        print(batch_size)
+        print(f"len_q: {len_q}, len_k: {len_k}")
 
 
         h_q = project_q(query)             # (batch, len_q, num_heads * dim_head)
